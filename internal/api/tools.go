@@ -76,7 +76,14 @@ func (s *Server) authorizeTool(ctx context.Context, t *config.Tool) (*config.Too
 
 // permitted reports whether the caller may use this tool.
 func (s *Server) permitted(ctx context.Context, t *config.Tool) bool {
-	if len(t.AllowedGroups) == 0 {
+	return inGroups(ctx, t.AllowedGroups)
+}
+
+// inGroups reports whether the caller is in one of allowed. An empty list
+// admits everyone. It takes a context rather than the request so the MCP
+// endpoint, whose tool calls carry no *http.Request, decides by the same code.
+func inGroups(ctx context.Context, allowed []string) bool {
+	if len(allowed) == 0 {
 		return true
 	}
 	// Config refuses allowed_groups without auth.enabled, so a request reaching
@@ -86,7 +93,7 @@ func (s *Server) permitted(ctx context.Context, t *config.Tool) bool {
 		return false
 	}
 	return slices.ContainsFunc(u.Groups, func(g string) bool {
-		return slices.Contains(t.AllowedGroups, g)
+		return slices.Contains(allowed, g)
 	})
 }
 

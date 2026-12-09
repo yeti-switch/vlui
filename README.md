@@ -124,7 +124,8 @@ tools:
 (`/http` selects the http tool above), and it is what each request sends, so
 renaming one breaks links to it. ASCII letters, digits, dashes and underscores
 (the `tooltip` and `letters` may be in any script), and
-not `api`, `healthz` or `assets`: the server answers those paths itself, and a
+not `api`, `healthz`, `assets`, `icons`, `status` or `mcp`: the server answers
+those paths itself, and a
 tool named for one is refused at startup rather than becoming a dead link.
 `tooltip` defaults to the id.
 
