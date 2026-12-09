@@ -268,6 +268,14 @@ jobs:
                 --set config.auth.issuer=https://idp \
                 --set config.auth.redirect_url=https://x/api/auth/callback \
                 --set config.auth.cookie_secret=tooshort
+          # A ZITADEL project id left unquoted is a number, and renders back
+          # rounded: every agent's token would then fail the audience check.
+          fails --set config.auth.enabled=true \
+                --set config.auth.issuer=https://idp \
+                --set config.auth.redirect_url=https://x/api/auth/callback \
+                --set config.auth.cookie_secret=0123456789abcdef0123456789abcdef \
+                --set config.auth.mcp.enabled=true \
+                --set config.auth.mcp.audience=312345678901234567
 
       # kubeconform from its own release rather than through an action.
       #
@@ -327,3 +335,12 @@ jobs:
           check --set 'config.tools[0].id=main' --set 'config.tools[0].icon=gear' \
                 --set 'config.tools[1].id=yeti' --set 'config.tools[1].letters=YTI' \
                 --set 'config.tools[1].query=named_tags.system:yeti'
+          check --set config.auth.enabled=true \
+                --set config.auth.issuer=https://idp.example.com \
+                --set config.auth.client_id=vlui \
+                --set config.auth.redirect_url=https://logs.example.com/api/auth/callback \
+                --set config.auth.cookie_secret=0123456789abcdef0123456789abcdef \
+                --set config.auth.mcp.enabled=true \
+                --set config.auth.mcp.resource_url=https://logs.example.com/mcp \
+                --set 'config.auth.mcp.client_ids[0]=vlui-mcp' \
+                --set config.auth.mcp.callback_port=33418

@@ -3,7 +3,7 @@
 // query. Icon-width by design — the query line and the table are the page, and
 // these are the controls you touch once a day.
 import { iconBody } from '../icons'
-import type { Tool, User } from '../types'
+import type { MCPInfo, Tool, User } from '../types'
 import ThemeToggle from './ThemeToggle.vue'
 import TimezoneSelect from './TimezoneSelect.vue'
 import UserMenu from './UserMenu.vue'
@@ -13,6 +13,7 @@ defineProps<{
   commit: string
   authEnabled: boolean
   user: User | null
+  mcp?: MCPInfo
   tools: Tool[]
   activeTool: string
 }>()
@@ -61,7 +62,7 @@ const emit = defineEmits<{
     <div class="prefs">
       <TimezoneSelect />
       <ThemeToggle />
-      <UserMenu v-if="authEnabled && user" :user="user" @sign-out="emit('sign-out')" />
+      <UserMenu v-if="authEnabled && user" :user="user" :mcp="mcp" @sign-out="emit('sign-out')" />
 
       <!-- Last of all, the version. The rail is only 48px wide, so only the
            number fits; its hover label carries the flag and the line under it —

@@ -153,10 +153,13 @@ func run() error {
 	}
 
 	apiSrv := api.New(cfg, client, a, m, log, version, commit)
+	if a != nil {
+		a.OnBearer = m.BearerCheck
+	}
 
 	srv := &http.Server{
 		Addr:    cfg.Listen,
-		Handler: router(cfg, apiSrv, favicon, log),
+		Handler: router(cfg, apiSrv, a, favicon, log),
 		// Header timeout only. A read timeout would cap how long a query may
 		// take, and a write timeout would cut live tailing off mid-stream —
 		// both are bounded by their own contexts instead.
@@ -206,7 +209,7 @@ func run() error {
 
 // router mounts the whole application under base_path: the API, the health
 // endpoint and the SPA. The metrics listener is deliberately not here.
-func router(cfg config.Config, apiSrv *api.Server, favicon *webui.Favicon, log *slog.Logger) http.Handler {
+func router(cfg config.Config, apiSrv *api.Server, a *auth.Auth, favicon *webui.Favicon, log *slog.Logger) http.Handler {
 	app := chi.NewRouter()
 	app.Use(middleware.Recoverer)
 	app.Use(securityHeaders)
@@ -219,6 +222,22 @@ func router(cfg config.Config, apiSrv *api.Server, favicon *webui.Favicon, log *
 	})
 
 	app.Mount("/api", apiSrv.Routes())
+
+	/* The endpoint for AI agents, beside /api rather than inside it: it takes a
+	 * bearer token where /api takes the session cookie, and the two must not be
+	 * confused for each other. Config refuses mcp without auth, so a is set
+	 * whenever this is on; the second condition is for a reader, not a case.
+	 *
+	 * The metadata document is how an agent that was answered 401 finds the
+	 * issuer to sign in at. It is served unauthenticated, as it has to be, and
+	 * says nothing that is not already in the 401.
+	 */
+	mcpOn := cfg.Auth.MCP.Enabled && a != nil
+	if mcpOn {
+		app.With(middleware.RequestID, apiSrv.Observe).Handle("/mcp", a.BearerMiddleware(apiSrv.MCPHandler()))
+		app.Get(auth.MetadataPath, a.ProtectedResourceMetadata)
+		app.Get("/.well-known/oauth-protected-resource", a.ProtectedResourceMetadata)
+	}
 
 	// The SPA shell is served to anyone: it is only JavaScript, and it asks
 	// /api/auth/me who it is talking to before it shows anything.
@@ -234,6 +253,12 @@ func router(cfg config.Config, apiSrv *api.Server, favicon *webui.Favicon, log *
 
 	root := chi.NewRouter()
 	root.Mount(cfg.BasePath, http.StripPrefix(cfg.BasePath, app))
+	if mcpOn {
+		// Where RFC 9728 puts the document for a resource under a path: at the
+		// host root. It only arrives here if the proxy forwards it; the 401
+		// points at the copy under base_path, which always does.
+		root.Get(a.MetadataRootPath(), a.ProtectedResourceMetadata)
+	}
 	return root
 }
 

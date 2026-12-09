@@ -824,6 +824,7 @@ onUnmounted(() => {
       :commit="cfg?.commit ?? ''"
       :auth-enabled="cfg?.auth_enabled ?? false"
       :user="cfg?.user ?? null"
+      :mcp="cfg?.mcp"
       :tools="cfg?.tools ?? []"
       :active-tool="tool?.id ?? ''"
       @sign-out="signOut"

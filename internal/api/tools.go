@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
@@ -37,26 +38,32 @@ import (
 // less restrictive tool. If the rail is meant to be a boundary rather than a
 // convenience, the wide tools need allowed_groups — see config.Tool.
 func (s *Server) resolveTool(r *http.Request) (*config.Tool, error) {
+	return s.toolFor(r.Context(), r.FormValue("tool"))
+}
+
+// toolFor is resolveTool without the request: the one place a tool id becomes a
+// tool, for the HTTP API and the MCP endpoint alike, so neither can be a way
+// around the other's rules.
+func (s *Server) toolFor(ctx context.Context, id string) (*config.Tool, error) {
 	if len(s.cfg.Tools) == 0 {
 		return nil, nil
 	}
 
-	id := r.FormValue("tool")
 	if id == "" {
 		// Deliberately the first tool rather than an unfiltered read.
-		return s.authorizeTool(r, &s.cfg.Tools[0])
+		return s.authorizeTool(ctx, &s.cfg.Tools[0])
 	}
 
 	for i := range s.cfg.Tools {
 		if s.cfg.Tools[i].ID == id {
-			return s.authorizeTool(r, &s.cfg.Tools[i])
+			return s.authorizeTool(ctx, &s.cfg.Tools[i])
 		}
 	}
 	return nil, &toolError{code: http.StatusBadRequest, msg: fmt.Sprintf("unknown tool %q", id)}
 }
 
-func (s *Server) authorizeTool(r *http.Request, t *config.Tool) (*config.Tool, error) {
-	if s.permitted(r, t) {
+func (s *Server) authorizeTool(ctx context.Context, t *config.Tool) (*config.Tool, error) {
+	if s.permitted(ctx, t) {
 		return t, nil
 	}
 	// Named, not hidden behind a 404: the operator can see the tool is a thing
@@ -68,19 +75,43 @@ func (s *Server) authorizeTool(r *http.Request, t *config.Tool) (*config.Tool, e
 }
 
 // permitted reports whether the caller may use this tool.
-func (s *Server) permitted(r *http.Request, t *config.Tool) bool {
+func (s *Server) permitted(ctx context.Context, t *config.Tool) bool {
 	if len(t.AllowedGroups) == 0 {
 		return true
 	}
 	// Config refuses allowed_groups without auth.enabled, so a request reaching
 	// here with no user is one the middleware would already have rejected.
-	u, ok := auth.UserFrom(r.Context())
+	u, ok := auth.UserFrom(ctx)
 	if !ok {
 		return false
 	}
 	return slices.ContainsFunc(u.Groups, func(g string) bool {
 		return slices.Contains(t.AllowedGroups, g)
 	})
+}
+
+// mcpTools are the tools this caller's agent may use: those visible to them
+// that the config offers on the MCP endpoint, in rail order.
+func (s *Server) mcpTools(ctx context.Context) []*config.Tool {
+	vis := s.visibleTools(ctx)
+	out := vis[:0:0]
+	for _, t := range vis {
+		if t.MCPAllowed {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// visibleTools are the tools this caller may select, in rail order.
+func (s *Server) visibleTools(ctx context.Context) []*config.Tool {
+	out := make([]*config.Tool, 0, len(s.cfg.Tools))
+	for i := range s.cfg.Tools {
+		if t := &s.cfg.Tools[i]; s.permitted(ctx, t) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // filters is what every handler passes to the client.

@@ -2,12 +2,28 @@
 // The signed-in user, at the foot of the rail. Rendered only when
 // authentication is on — an avatar for "anonymous" would say nothing.
 import { computed, ref, watch } from 'vue'
-import type { User } from '../types'
+import McpConnect from './McpConnect.vue'
+import type { MCPInfo, User } from '../types'
 
-const props = defineProps<{ user: User }>()
+const props = defineProps<{ user: User; mcp?: MCPInfo }>()
 const emit = defineEmits<{ 'sign-out': [] }>()
 
 const open = ref(false)
+const button = ref<HTMLButtonElement | null>(null)
+// The connect dialog. It outlives the menu it was opened from.
+const connecting = ref(false)
+
+function connect() {
+  open.value = false
+  connecting.value = true
+}
+
+// Back where the keyboard was before the dialog: the menu that opened it is
+// gone, so its button.
+function connected() {
+  connecting.value = false
+  button.value?.focus()
+}
 const root = ref<HTMLElement | null>(null)
 
 const label = computed(() => props.user.name || props.user.email || props.user.sub)
@@ -33,7 +49,7 @@ watch(open, (isOpen) => {
 
 <template>
   <div ref="root" class="user">
-    <button type="button" class="rail-btn" :aria-label="label" :aria-expanded="open" @click="open = !open">
+    <button ref="button" type="button" class="rail-btn" :aria-label="label" :aria-expanded="open" @click="open = !open">
       <span class="ini">{{ initials }}</span>
       <span class="tip">{{ label }}</span>
     </button>
@@ -43,8 +59,11 @@ watch(open, (isOpen) => {
         <strong>{{ user.name || user.email || user.sub }}</strong>
         <span v-if="user.email && user.name" class="muted">{{ user.email }}</span>
       </div>
+      <button v-if="mcp" type="button" class="item" @click="connect">Connect AI agent (MCP)</button>
       <button type="button" class="out" @click="emit('sign-out')">Sign out</button>
     </div>
+
+    <McpConnect v-if="connecting && mcp" :mcp="mcp" @close="connected" />
   </div>
 </template>
 
@@ -85,5 +104,6 @@ watch(open, (isOpen) => {
   word-break: break-word;
 }
 
-.out { width: 100%; }
+.item, .out { width: 100%; }
+.item { margin-bottom: 6px; }
 </style>

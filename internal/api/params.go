@@ -25,7 +25,11 @@ import (
 // at all narrowing it, and a request with no query is more likely a bug in a
 // caller than an intention.
 func queryFor(r *http.Request, tool *config.Tool) (string, error) {
-	if q := strings.TrimSpace(r.FormValue("query")); q != "" {
+	return queryOrStar(r.FormValue("query"), tool)
+}
+
+func queryOrStar(query string, tool *config.Tool) (string, error) {
+	if q := strings.TrimSpace(query); q != "" {
 		return q, nil
 	}
 	if tool != nil && tool.Query != "" {
@@ -42,13 +46,17 @@ func (s *Server) timeRange(r *http.Request) (vl.Range, error) {
 	if err != nil {
 		return vl.Range{}, fmt.Errorf("end: %w", err)
 	}
-	if end.IsZero() {
-		end = time.Now()
-	}
-
 	start, err := parseTime(r.FormValue("start"))
 	if err != nil {
 		return vl.Range{}, fmt.Errorf("start: %w", err)
+	}
+	return s.rangeOf(start, end)
+}
+
+// rangeOf fills in the bounds the caller left out (zero) and checks the result.
+func (s *Server) rangeOf(start, end time.Time) (vl.Range, error) {
+	if end.IsZero() {
+		end = time.Now()
 	}
 	if start.IsZero() {
 		start = end.Add(-s.cfg.VictoriaLogs.DefaultRange)

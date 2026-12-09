@@ -7,10 +7,12 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -41,7 +43,7 @@ func New(cfg config.Config, client *vl.Client, a *auth.Auth, m *metrics.Metrics,
 func (s *Server) Routes() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(s.observe)
+	r.Use(s.Observe)
 
 	// Auth endpoints sit OUTSIDE the middleware below: logging in cannot
 	// require being logged in.
@@ -73,9 +75,10 @@ func (s *Server) Routes() http.Handler {
 	return r
 }
 
-// observe records every served request under its route pattern rather than its
+// Observe records every served request under its route pattern rather than its
 // path, so a thousand distinct field names cannot become a thousand series.
-func (s *Server) observe(next http.Handler) http.Handler {
+// Exported for the one route that is mounted beside /api: /mcp.
+func (s *Server) Observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
@@ -162,6 +165,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		// Only the styles the tools above actually refer to: a style nobody on
 		// this rail can reach is not this caller's business.
 		ValueStyles map[string]valueStyleJSON `json:"value_styles,omitempty"`
+		// How to connect an AI agent. Absent when the endpoint is off.
+		MCP *mcpInfo `json:"mcp,omitempty"`
 	}{
 		Version:      s.version,
 		Commit:       s.commit,
@@ -173,6 +178,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		TailMaxSecs:  s.cfg.VictoriaLogs.TailMaxDuration.Seconds(),
 		Queries:      make([]presetJSON, 0, len(s.cfg.Queries)),
 		Tools:        make([]toolJSON, 0, len(s.cfg.Tools)),
+		MCP:          s.mcpInfo(r.Context()),
 	}
 	if u, ok := auth.UserFrom(r.Context()); ok {
 		out.User = &u
@@ -186,11 +192,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	//
 	// Only the tools this caller may actually select are listed: a rail full of
 	// icons that answer 403 would be a worse experience than a shorter rail.
-	for i := range s.cfg.Tools {
-		t := &s.cfg.Tools[i]
-		if !s.permitted(r, t) {
-			continue
-		}
+	for _, t := range s.visibleTools(r.Context()) {
 		fields := make([]fieldJSON, 0, len(t.Fields))
 		for _, f := range t.Fields {
 			fields = append(fields, fieldJSON{Name: f.Name, Label: f.Label, Style: f.Style})
@@ -227,6 +229,52 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, out)
+}
+
+// mcpInfo is what the UI needs to tell a user how to connect an AI agent: the
+// arguments of `claude mcp add`, and nothing that is a secret — the client is a
+// public one, and the agent signs in as the user.
+type mcpInfo struct {
+	ServerName string `json:"server_name"`
+	URL        string `json:"url"`
+	ClientID   string `json:"client_id"`
+	// 0 when the config names none: the command then leaves the port out.
+	CallbackPort int `json:"callback_port,omitempty"`
+	// Where the agent learns the issuer's endpoints. Given explicitly because
+	// not every provider also publishes the OAuth form of the document
+	// (/.well-known/oauth-authorization-server), which is the one an MCP client
+	// looks for first.
+	// Absent for an http issuer.
+	AuthServerMetadataURL string `json:"auth_server_metadata_url,omitempty"`
+}
+
+func (s *Server) mcpInfo(ctx context.Context) *mcpInfo {
+	m := s.cfg.Auth.MCP
+	if !s.cfg.Auth.Enabled || !m.Enabled || len(m.ClientIDs) == 0 {
+		return nil
+	}
+	// Nothing to connect to for this user: no tool they can see is offered to
+	// agents. The menu would lead to an agent with no tools.
+	if len(s.mcpTools(ctx)) == 0 {
+		return nil
+	}
+	name := m.ServerName
+	if name == "" {
+		name = auth.DefaultServerName
+	}
+	info := &mcpInfo{
+		ServerName:   name,
+		URL:          m.ResourceURL,
+		ClientID:     m.ClientIDs[0],
+		CallbackPort: m.CallbackPort,
+	}
+	// Only over https: Claude Code refuses an http authServerMetadataUrl, and
+	// drops the whole server entry with it. An http issuer — a local Keycloak —
+	// is found from the resource metadata instead.
+	if strings.HasPrefix(s.cfg.Auth.Issuer, "https://") {
+		info.AuthServerMetadataURL = strings.TrimSuffix(s.cfg.Auth.Issuer, "/") + "/.well-known/openid-configuration"
+	}
+	return info
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

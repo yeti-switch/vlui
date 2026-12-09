@@ -122,7 +122,8 @@ tools:
 
 `id` is required and unique — it *is* the URL, since a tool is a path segment
 (`/http` selects the http tool above), and it is what each request sends, so
-renaming one breaks links to it. Letters, digits, dashes and underscores, and
+renaming one breaks links to it. ASCII letters, digits, dashes and underscores
+(the `tooltip` and `letters` may be in any script), and
 not `api`, `healthz` or `assets`: the server answers those paths itself, and a
 tool named for one is refused at startup rather than becoming a dead link.
 `tooltip` defaults to the id.
@@ -214,6 +215,79 @@ shortcuts, gate the wide tools with `allowed_groups` (needs `auth.enabled`):
 
 Such a tool is refused with 403 and left out of `/api/config`. None of it
 restricts anyone who can reach VictoriaLogs directly.
+
+## AI agents (MCP)
+
+vlui can serve the same logs to an AI agent — Claude Code, or anything else
+that speaks the [Model Context Protocol](https://modelcontextprotocol.io) — at
+`<base_path>/mcp`. Off by default, and only with `auth.enabled`.
+
+The agent signs in **as a user**, at the same OIDC issuer, and is offered the
+tools of the rail that user sees **and** that opt in with `mcp_allowed: true`.
+That is off by default, per tool, so switching the endpoint on publishes nothing
+by itself — and a config with no `tools:` at all offers an agent nothing either:
+
+```yaml
+tools:
+  - id: apilogs
+    icon: bolt
+    query: 'system: api'
+    mcp_allowed: true
+```
+
+| MCP tool | what it does |
+| --- | --- |
+| `search_<id>` | one per opted-in rail tool: fetch log entries, newest first, within that tool's `query` |
+| `log_hits` | count entries over time — the histogram |
+| `log_facets` | the most frequent values of every field |
+| `field_names`, `field_values` | which fields exist, and what one of them holds |
+
+The rules are the UI's, because the code is: a tool's `query` is sent as
+`extra_filters` on every call, a tool with `allowed_groups` does not exist for
+anyone outside them, a tool without `mcp_allowed` cannot be named even through
+the shared tools, and what the config says for people — the tooltip, the
+column labels, the `text` and `description` of a value style — is what the agent
+reads as each tool's description. Every tool is read-only. Every answer is
+capped — 500 rows, 256 KiB, at most 1,000 histogram buckets and 50 series, long
+field values clipped — and says when it was cut, so a wide question costs a
+narrower one, not the agent's whole context. A call the agent abandons stops its
+VictoriaLogs query at once.
+
+```yaml
+auth:
+  enabled: true
+  # …
+  mcp:
+    enabled: true
+    resource_url: https://logs.example.com/mcp   # public URL, base path included
+    client_ids: [vlui-mcp]
+    callback_port: 33418
+```
+
+vlui is only the resource server: it issues no tokens and stores none. Register
+a second client for the agent at your provider — **public, PKCE, no secret**,
+redirect URI `http://localhost:33418/callback`, JWT access tokens — next to
+vlui's own, so both see the same groups. Tokens of any other client are refused,
+as are ID tokens. `config.example.yml` has the remaining keys (`audience` for
+ZITADEL, `require_at_jwt`, `server_name`).
+
+Agents find where to sign in from the issuer's discovery document, so the
+issuer has to publish one: with `auth_url`/`token_url` given by hand, vlui
+warns at startup. An account outside `auth.allowed_groups` is refused with a
+plain 403; the groups it has are in vlui's log, not the answer.
+
+To connect, open the user menu at the foot of the rail → **Connect AI agent
+(MCP)**, which shows this command filled in:
+
+```sh
+claude mcp add --scope user --transport http vlui https://logs.example.com/mcp \
+  --client-id vlui-mcp --callback-port 33418
+```
+
+Then restart Claude Code, run `/mcp`, pick the server and choose Authenticate.
+
+A reverse proxy only has to forward `/mcp` and `/.well-known/` under the base
+path, which it already does if it forwards the app.
 
 ## Metrics
 

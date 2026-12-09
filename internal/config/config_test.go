@@ -217,8 +217,8 @@ tools:
 func TestToolIDs(t *testing.T) {
 	cases := map[string]string{
 		"tools:\n  - tooltip: X\n    icon: gear\n":                           "id must be set",
-		"tools:\n  - id: a b\n    icon: gear\n":                              "use letters, digits",
-		"tools:\n  - id: api/logs\n    icon: gear\n":                         "use letters, digits",
+		"tools:\n  - id: a b\n    icon: gear\n":                              "use ASCII letters, digits",
+		"tools:\n  - id: api/logs\n    icon: gear\n":                         "use ASCII letters, digits",
 		"tools:\n  - id: sip\n    icon: gear\n  - id: sip\n    icon: bolt\n": "has to be unique",
 		// The id is a path segment now, so it cannot be one the server answers
 		// on itself: /api is the API and /healthz is the health check, and a
@@ -250,9 +250,14 @@ func TestToolIDs(t *testing.T) {
 		t.Errorf("tooltip = %q, want it to fall back to the id", cfg.Tools[0].Tooltip)
 	}
 
-	// Non-ASCII ids are fine: they are percent-encoded in the URL.
-	if _, err := config.Load(write(t, "tools:\n  - id: цод\n    letters: ЦОД\n")); err != nil {
-		t.Errorf("a Cyrillic id was refused: %v", err)
+	// The id is ASCII — it is also the agent's tool name, search_<id> — but
+	// what people read may be in any script.
+	if _, err := config.Load(write(t, "tools:\n  - id: dc\n    tooltip: ЦОД\n    letters: ЦОД\n")); err != nil {
+		t.Errorf("a Cyrillic tooltip and letters were refused: %v", err)
+	}
+	_, err = config.Load(write(t, "tools:\n  - id: цод\n    letters: ЦОД\n"))
+	if err == nil || !strings.Contains(err.Error(), "ASCII") {
+		t.Errorf("a Cyrillic id: err = %v, want it refused as not ASCII", err)
 	}
 }
 
@@ -282,6 +287,37 @@ func TestToolValidation(t *testing.T) {
 			name: "groups without auth",
 			body: "tools:\n  - id: x\n    icon: gear\n    query: 'a:b'\n    allowed_groups: [noc]\n",
 			want: "needs auth.enabled",
+		},
+		{
+			// No anonymous mode for agents: the endpoint only knows bearer
+			// tokens, and there is no issuer to check them against.
+			name: "mcp without auth",
+			body: "auth:\n  mcp:\n    enabled: true\n    resource_url: https://x/mcp\n    client_ids: [vlui-mcp]\n",
+			want: "auth.mcp.enabled needs auth.enabled",
+		},
+		{
+			// The endpoint is <base_path>/mcp; anything else sends agents to
+			// the SPA's HTML.
+			name: "mcp resource_url without the base path",
+			body: "base_path: /logs\nauth:\n  enabled: true\n  issuer: https://idp.example\n  client_id: x\n  redirect_url: https://x/logs/cb\n  mcp:\n    enabled: true\n    resource_url: https://x/mcp\n    client_ids: [vlui-mcp]\n",
+			want: `the endpoint is at "/logs/mcp"`,
+		},
+		{
+			name: "mcp resource_url with a trailing slash",
+			body: "auth:\n  enabled: true\n  issuer: https://idp.example\n  client_id: x\n  redirect_url: https://x/cb\n  mcp:\n    enabled: true\n    resource_url: https://x/mcp/\n    client_ids: [vlui-mcp]\n",
+			want: `the endpoint is at "/mcp"`,
+		},
+		{
+			// /mcp is the endpoint, whether or not it is switched on today.
+			name: "mcp as a tool id",
+			body: "tools:\n  - id: mcp\n    icon: gear\n",
+			want: "paths this app answers itself",
+		},
+		{
+			// search_<id> has to fit in an MCP tool name.
+			name: "id too long for an mcp tool name",
+			body: "auth:\n  enabled: true\n  issuer: https://idp.example\n  client_id: x\n  redirect_url: https://x/cb\n  cookie_secret: 0123456789012345678901234567890123\n  mcp:\n    enabled: true\n    resource_url: https://x/mcp\n    client_ids: [vlui-mcp]\ntools:\n  - id: " + strings.Repeat("a", 58) + "\n    icon: gear\n    mcp_allowed: true\n",
+			want: "at most 57",
 		},
 		{
 			name: "groups on an unfiltered tool",
@@ -496,7 +532,7 @@ tools:
     tooltip: API Logs
     letters: API
     query: 'system: api'
-  - id: цод
+  - id: dc
     tooltip: ЦОД
     letters: ЦОД
     query: 'system: dc'
@@ -508,9 +544,9 @@ tools:
 	if cfg.Tools[1].Letters != "API" || cfg.Tools[1].Icon != "" {
 		t.Errorf("tools[1] = %+v", cfg.Tools[1])
 	}
-	// A tool named in Cyrillic is not doing anything unusual.
-	if cfg.Tools[2].ID != "цод" {
-		t.Errorf("tools[2].id = %q, want цод", cfg.Tools[2].ID)
+	// A tool labelled in Cyrillic is not doing anything unusual.
+	if cfg.Tools[2].Tooltip != "ЦОД" || cfg.Tools[2].Letters != "ЦОД" {
+		t.Errorf("tools[2] = %+v", cfg.Tools[2])
 	}
 }
 
