@@ -147,7 +147,9 @@ type MCPConfig struct {
 	// RequireATJWT refuses tokens whose JOSE typ is not at+jwt (RFC 9068). It is
 	// what keeps an ID token, signed by the same keys, from being replayed as an
 	// access token. Default true; turn it off only for a provider that issues
-	// JWT access tokens without that header.
+	// JWT access tokens without that header. Off, every token is also put to
+	// the provider's userinfo endpoint, which accepts access tokens only — so
+	// one is then required, and costs a call per token (cached).
 	RequireATJWT *bool `yaml:"require_at_jwt"`
 
 	// CallbackPort is the localhost port in the redirect URI registered for

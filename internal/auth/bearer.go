@@ -213,10 +213,22 @@ func (a *Auth) verifyAccess(ctx context.Context, raw string) (User, error) {
 	u := User{Subject: tok.Subject}
 	profile := []map[string]any{claims}
 
+	/* Without the typ check, nothing above tells an ID token — which every
+	 * client of the issuer receives, signed with the same keys — from an access
+	 * token. Userinfo does: OIDC Core §5.3 has it accept access tokens only, so
+	 * asking it about this one is the independent check. It is asked whether or
+	 * not the groups are in the token, and its refusal refuses the token.
+	 */
+	_, groupsInToken := claimAt(claims, a.cfg.GroupsClaim)
+	mustAsk := !*a.cfg.MCP.RequireATJWT
+	if mustAsk && userinfoURL == "" {
+		return User{}, fmt.Errorf("%w: require_at_jwt is off, and without a userinfo endpoint nothing tells an ID token from an access token", errMisconfigured)
+	}
+
 	// The groups claim may be in the token (Zitadel, with roles asserted) or
 	// only at userinfo (uauth). Asking userinfo also has uauth refuse a user who
 	// was disabled after the token was issued.
-	if _, ok := claimAt(claims, a.cfg.GroupsClaim); ok {
+	if groupsInToken && !mustAsk {
 		u.Groups = claimValues(claims, a.cfg.GroupsClaim)
 	} else if userinfoURL != "" {
 		info, err := a.userinfo(ctx, userinfoURL, raw)
@@ -229,8 +241,13 @@ func (a *Auth) verifyAccess(ctx context.Context, raw string) (User, error) {
 		}
 		// Read from the userinfo document as a whole, not merged into the
 		// token's claims: a merge by top-level key would lose a nested path
-		// whose parent the token has and whose leaf only userinfo has.
-		u.Groups = claimValues(info, a.cfg.GroupsClaim)
+		// whose parent the token has and whose leaf only userinfo has. Asked
+		// only as the check above, the token's own groups still win.
+		if groupsInToken {
+			u.Groups = claimValues(claims, a.cfg.GroupsClaim)
+		} else {
+			u.Groups = claimValues(info, a.cfg.GroupsClaim)
+		}
 		profile = append(profile, info)
 	} else {
 		// Nowhere to learn groups from: the user is in none. That fails

@@ -541,7 +541,15 @@ func (s *Server) mcpSearch(ctx context.Context, name, id string, in searchIn) (*
 	size := 0
 	for len(out.Rows) < limit {
 		line, readErr := br.ReadBytes('\n')
-		if row := projectRow(line, in.Fields); row != nil {
+		row := projectRow(line, in.Fields)
+		if row == nil && len(bytes.TrimSpace(line)) > 0 && (readErr == nil || errors.Is(readErr, io.EOF)) {
+			// VictoriaLogs writes nothing but JSON objects, one a line. A line
+			// that is not one — or an entry cut off before its newline at the
+			// end — is a stream gone wrong, and its entry is lost: say so
+			// rather than answer as if it never matched.
+			readErr = errBrokenRow
+		}
+		if row != nil {
 			if size+len(row) > mcpMaxBytes {
 				out.Truncated = true
 				// One entry larger than the whole allowance: say so in its
@@ -562,6 +570,9 @@ func (s *Server) mcpSearch(ctx context.Context, name, id string, in searchIn) (*
 				// Rows already read are still true; the answer says it is short.
 				s.log.Warn("mcp: query stream failed part-way", "tool", name, "rows", len(out.Rows), "err", readErr)
 				out.Error = "the stream from VictoriaLogs broke off before the query finished; these rows are incomplete"
+				if errors.Is(readErr, errBrokenRow) {
+					out.Error = "VictoriaLogs sent an entry that could not be read; the rows after it are missing"
+				}
 				if errors.Is(readErr, context.DeadlineExceeded) {
 					out.Error = "VictoriaLogs did not finish in time; these rows are incomplete — narrow the time range or the query"
 				}
@@ -574,6 +585,9 @@ func (s *Server) mcpSearch(ctx context.Context, name, id string, in searchIn) (*
 	s.m.AddBytes(int64(size))
 	return jsonResult(out)
 }
+
+// errBrokenRow is a line of the query stream that is not a whole JSON object.
+var errBrokenRow = errors.New("VictoriaLogs sent an entry that could not be read")
 
 // projectRow is one NDJSON line as a row of the answer: whole, or only the
 // fields asked for. Nil for a blank line or one that is not a JSON object.
@@ -807,6 +821,9 @@ func (s *Server) mcpShownFor(tool string, err error) string {
 		return te.msg
 	case errors.As(err, &ie):
 		return string(ie)
+	case errors.Is(err, errBrokenRow):
+		s.log.Warn("mcp: victorialogs sent an unreadable entry", "tool", tool)
+		return err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		s.log.Warn("mcp: victorialogs timed out", "tool", tool)
 		return "VictoriaLogs did not answer in time: narrow the time range or the query"

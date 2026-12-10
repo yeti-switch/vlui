@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,9 +20,16 @@ import (
 
 // idp is a provider that issues tokens the way uauth does: access tokens typed
 // at+jwt, with the issuer as audience and no roles; roles only at userinfo.
+// Like any conformant provider, its userinfo accepts only access tokens it
+// issued.
 type idp struct {
-	url      string
-	key      *rsa.PrivateKey
+	url string
+	key *rsa.PrivateKey // what tokens are signed with
+
+	published atomic.Pointer[rsa.PublicKey] // what /keys serves, as k1
+	gate      atomic.Pointer[chan struct{}] // when set, /keys waits for it to close
+	issued    sync.Map                      // access tokens minted, for userinfo
+
 	userinfo atomic.Int32 // calls
 	keys     atomic.Int32 // JWKS fetches
 	roles    []string     // what userinfo answers
@@ -41,12 +49,16 @@ func newIDP(t *testing.T) *idp {
 		t.Fatal(err)
 	}
 	p := &idp{key: key, roles: []string{"devs"}}
+	p.published.Store(&key.PublicKey)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/keys":
 			p.keys.Add(1)
+			if g := p.gate.Load(); g != nil {
+				<-*g
+			}
 			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
-				{Key: &key.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"},
+				{Key: p.published.Load(), KeyID: "k1", Algorithm: "RS256", Use: "sig"},
 			}})
 		case "/keys-down":
 			p.keys.Add(1)
@@ -55,7 +67,8 @@ func newIDP(t *testing.T) *idp {
 			w.WriteHeader(http.StatusUnauthorized)
 		case "/userinfo":
 			p.userinfo.Add(1)
-			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if _, minted := p.issued.Load(tok); !ok || !minted {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -103,6 +116,12 @@ func (p *idp) sign(t *testing.T, typ string, claims map[string]any) string {
 
 // access mints a uauth-shaped access token; extra overrides its claims.
 func (p *idp) access(t *testing.T, extra map[string]any) string {
+	return p.accessTyped(t, "at+jwt", extra)
+}
+
+// accessTyped is access with another JOSE typ, as providers that do not follow
+// RFC 9068 issue them.
+func (p *idp) accessTyped(t *testing.T, typ string, extra map[string]any) string {
 	c := map[string]any{
 		"iss": p.url, "sub": "alice", "aud": p.url, "client_id": "vlui-mcp",
 		"scope": "openid profile", "iat": time.Now().Unix(), "exp": time.Now().Add(10 * time.Minute).Unix(),
@@ -110,7 +129,9 @@ func (p *idp) access(t *testing.T, extra map[string]any) string {
 	for k, v := range extra {
 		c[k] = v
 	}
-	return p.sign(t, "at+jwt", c)
+	tok := p.sign(t, typ, c)
+	p.issued.Store(tok, true)
+	return tok
 }
 
 func bearerAuth(t *testing.T, p *idp, edit func(*Config)) *Auth {
@@ -547,18 +568,36 @@ func TestMCPConfigValidation(t *testing.T) {
 	}
 }
 
-// The control for "an ID token" above: without the typ check it would pass,
-// so typ is the only thing refusing it.
-func TestIDTokenPassesOnlyWithoutTheTypCheck(t *testing.T) {
+// The control for "an ID token" above, and what replaces the typ check when
+// it is off. Without it nothing in the token tells an ID token from an access
+// token, so every token is put to userinfo, which accepts access tokens only.
+func TestWithoutTheTypCheckUserinfoTellsTokensApart(t *testing.T) {
 	p := newIDP(t)
 	off := false
 	a := bearerAuth(t, p, func(c *Config) { c.MCP.RequireATJWT = &off })
+
 	idToken := p.sign(t, "JWT", map[string]any{
-		"iss": p.url, "sub": "alice", "aud": "vlui-mcp", "azp": "vlui-mcp",
-		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
+		"iss": p.url, "sub": "alice", "aud": "vlui-mcp", "azp": "vlui-mcp", "nonce": "n",
+		"email": "alice@example.com", "name": "Alice", // nothing for userinfo to fill in, either
+		"roles": []string{"ops"}, // groups in the token: no reason to ask userinfo, but it is asked
+		"iat":   time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
 	})
-	if rec, _ := callMCP(t, a, idToken); rec.Code != http.StatusOK {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	if rec, _ := callMCP(t, a, idToken); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("an ID token: status %d, want 401 (%s)", rec.Code, rec.Body)
+	}
+
+	// An access token from a provider that types it plain JWT passes, and
+	// keeps the groups it carries.
+	rec, u := callMCP(t, a, p.accessTyped(t, "JWT", map[string]any{"roles": []string{"ops"}}))
+	if rec.Code != http.StatusOK || len(u.Groups) != 1 || u.Groups[0] != "ops" {
+		t.Fatalf("an access token: status %d, user %+v (%s)", rec.Code, u, rec.Body)
+	}
+
+	// Off, with nowhere to check, nothing could tell them apart: refused as
+	// a configuration error, not waved through.
+	a = bearerAuth(t, p, func(c *Config) { c.MCP.RequireATJWT = &off; c.UserInfoURL = "" })
+	if rec, _ := callMCP(t, a, p.accessTyped(t, "JWT", map[string]any{"roles": []string{"ops"}})); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("no userinfo: status %d, want 500", rec.Code)
 	}
 }
 
@@ -648,5 +687,147 @@ func TestBearerProfileLookupRefusals(t *testing.T) {
 		if rec, _ := callMCP(t, a, p.access(t, map[string]any{"roles": []string{"ops"}})); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s: status %d, want 401", c.name, rec.Code)
 		}
+	}
+}
+
+// keysOf is the access key set of a, to age it as time would.
+func keysOf(t *testing.T, a *Auth) *accessKeys {
+	t.Helper()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.accessKeys == nil {
+		t.Fatal("no access key set")
+	}
+	return a.accessKeys
+}
+
+func (k *accessKeys) age(d time.Duration) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.fetched = k.fetched.Add(-d)
+	k.good = k.good.Add(-d)
+}
+
+func goodToken(t *testing.T, p *idp) string {
+	return p.access(t, map[string]any{"roles": []string{"ops"}, "email": "a@x", "jti": rand.Text()})
+}
+
+// A rotation that keeps the key id: the new key fails against the cached one,
+// and is fetched — rate-limited, as for any failure.
+func TestBearerPicksUpARotationUnderTheSameKeyID(t *testing.T) {
+	p := newIDP(t)
+	a := bearerAuth(t, p, nil)
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Fatalf("before: status %d", rec.Code)
+	}
+
+	next, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.key = next
+	p.published.Store(&next.PublicKey)
+	keysOf(t, a).age(keysRefreshMin)
+
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Fatalf("after the rotation: status %d (%s)", rec.Code, rec.Body)
+	}
+	if n := p.keys.Load(); n != 2 {
+		t.Errorf("JWKS fetched %d times, want 2", n)
+	}
+}
+
+// A key the IdP withdraws stops being trusted once the keys are old, even if
+// every token keeps naming it and none ever fails.
+func TestBearerStopsTrustingAWithdrawnKey(t *testing.T) {
+	p := newIDP(t)
+	a := bearerAuth(t, p, nil)
+	old := p.key
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Fatalf("before: status %d", rec.Code)
+	}
+
+	next, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.published.Store(&next.PublicKey) // old is withdrawn; tokens still signed with it
+	ks := keysOf(t, a)
+	ks.age(keysMaxAge + time.Minute)
+
+	// The request that notices the age is not held up: it is judged by the
+	// keys there are, and the fetch runs behind it.
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Fatalf("while refreshing: status %d", rec.Code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for p.keys.Load() < 2 || !ks.fetching.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("the stale keys were never fetched again")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ks.fetching.Unlock()
+
+	p.key = old
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a token signed with the withdrawn key: status %d, want 401", rec.Code)
+	}
+}
+
+// The fetch is shared by every request until the next one, so the caller that
+// started it hanging up must not leave everyone else with its cancellation.
+func TestBearerKeyFetchOutlivesItsCaller(t *testing.T) {
+	p := newIDP(t)
+	a := bearerAuth(t, p, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := keysOf(t, a).refresh(ctx); err != nil {
+		t.Fatalf("refresh with a cancelled caller: %v", err)
+	}
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Fatalf("status %d (%s)", rec.Code, rec.Body)
+	}
+	if n := p.keys.Load(); n != 1 {
+		t.Errorf("JWKS fetched %d times, want 1", n)
+	}
+}
+
+// A slow JWKS endpoint holds up only the requests waiting for it: a token whose
+// key is cached is checked while a fetch for an unknown key id hangs.
+func TestBearerSlowKeyFetchDoesNotBlockKnownKeys(t *testing.T) {
+	p := newIDP(t)
+	a := bearerAuth(t, p, nil)
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+
+	gate := make(chan struct{})
+	p.gate.Store(&gate)
+	defer close(gate)
+	keysOf(t, a).age(keysRefreshMin)
+
+	unknown := func() string {
+		opts := (&jose.SignerOptions{}).WithType("at+jwt").WithHeader("kid", "rotated")
+		s, _ := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: p.key}, opts)
+		b, _ := json.Marshal(map[string]any{"iss": p.url, "sub": "alice", "client_id": "vlui-mcp", "exp": time.Now().Add(time.Minute).Unix()})
+		jws, _ := s.Sign(b)
+		tok, _ := jws.CompactSerialize()
+		return tok
+	}()
+	go func() { _, _ = callMCP(t, a, unknown) }()
+	for p.keys.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	done := make(chan int, 1)
+	go func() { rec, _ := callMCP(t, a, goodToken(t, p)); done <- rec.Code }()
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Errorf("status %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a token with a cached key waited for the hanging fetch")
 	}
 }

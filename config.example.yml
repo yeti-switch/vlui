@@ -217,7 +217,9 @@ auth:
   #
   #   # Refuse tokens whose header is not typ: at+jwt. This is what stops an ID
   #   # token, signed with the same keys, being replayed as an access token.
-  #   # Turn off only for a provider whose JWT access tokens lack that header.
+  #   # Turn off only for a provider whose JWT access tokens lack that header:
+  #   # every token is then also checked at the provider's userinfo endpoint,
+  #   # which accepts access tokens only, so the provider must have one.
   #   # require_at_jwt: true
   #
   # Groups are read from the access token's groups_claim, or from the

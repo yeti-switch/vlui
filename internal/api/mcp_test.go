@@ -812,3 +812,43 @@ func TestMCPEveryAnswerIsCapped(t *testing.T) {
 		}
 	}
 }
+
+// An entry VictoriaLogs could not finish sending is not one that did not
+// match: the answer says rows are missing, or fails if there are none.
+func TestMCPSearchReportsAnUnreadableEntry(t *testing.T) {
+	cases := []struct {
+		name, body string
+		failed     bool
+		rows       int
+	}{
+		{"cut off at the end", `{"_msg":"a"}` + "\n" + `{"_msg":"b","host":`, false, 1},
+		{"garbage in the middle", `{"_msg":"a"}` + "\n" + "<html>oops</html>\n" + `{"_msg":"c"}` + "\n", false, 1},
+		{"only a cut-off entry", `{"_msg":"a","ho`, true, 0},
+		{"a whole last entry without its newline", `{"_msg":"a"}` + "\n" + `{"_msg":"b"}`, false, 2},
+	}
+	for _, c := range cases {
+		f := newFakeVL(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(c.body)) })
+		text, failed := callTool(t, mcpSession(t, mcpCfg(f.URL)), "search_everything", map[string]any{"query": "*"})
+		if failed != c.failed {
+			t.Errorf("%s: failed = %v, want %v: %s", c.name, failed, c.failed, text)
+			continue
+		}
+		if failed {
+			if !strings.Contains(text, "could not be read") {
+				t.Errorf("%s: %q", c.name, text)
+			}
+			continue
+		}
+		var out struct {
+			Count int    `json:"count"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatal(err)
+		}
+		wantErr := c.name != "a whole last entry without its newline"
+		if out.Count != c.rows || (out.Error != "") != wantErr {
+			t.Errorf("%s: count %d, error %q", c.name, out.Count, out.Error)
+		}
+	}
+}

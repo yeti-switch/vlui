@@ -55,6 +55,10 @@ type Auth struct {
 	// tokens caches verified MCP access tokens. See bearer.go.
 	tokens tokenCache
 
+	// accessKeys is the key set behind access; under mu. Kept for tests,
+	// which age it to see a rotation picked up.
+	accessKeys *accessKeys
+
 	// OnBearer, when set, is told the result of every bearer check on /mcp
 	// (the Bearer* constants). Set it before serving.
 	OnBearer func(result string)
@@ -206,7 +210,11 @@ func (a *Auth) accessVerifier(jwksURL string) *oidc.IDTokenVerifier {
 	for i, alg := range signingAlgs {
 		algs[i] = string(alg)
 	}
-	return oidc.NewVerifier(a.cfg.Issuer, newAccessKeys(jwksURL, a.http),
+	ks := newAccessKeys(jwksURL, a.http)
+	a.mu.Lock()
+	a.accessKeys = ks
+	a.mu.Unlock()
+	return oidc.NewVerifier(a.cfg.Issuer, ks,
 		&oidc.Config{SkipClientIDCheck: true, SupportedSigningAlgs: algs})
 }
 

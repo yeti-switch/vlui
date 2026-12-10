@@ -14,7 +14,7 @@ import (
 )
 
 /* accessKeys is the key set the MCP endpoint's access tokens are checked
- * against: the issuer's JWKS, fetched when a token names a key it has not seen.
+ * against: the issuer's JWKS.
  *
  * It exists instead of go-oidc's RemoteKeySet for one reason. RemoteKeySet
  * fetches the JWKS again whenever a signature fails to verify against what it
@@ -22,28 +22,47 @@ import (
  * and the wrong thing for an endpoint anyone can POST to: each forged token
  * would cost a request to the IdP, and an IdP that throttles them would turn
  * forgeries into 503s and idp_unavailable, the one result that means an
- * outage. So:
+ * outage. So every fetch is rate-limited, and what it is for decides what its
+ * failure means:
  *
- *   - A token whose key id is known, and whose signature does not verify with
- *     that key, is simply refused. No fetch: the keys are not the problem.
+ *   - A token naming a key id not seen yet — the first token, or the IdP has
+ *     rotated — fetches, at most once per keysRefreshMin. If that fetch fails
+ *     the IdP is unavailable, and the token cannot be judged either way: 503.
  *
- *   - A token naming a key id not yet seen — the IdP rotated its keys, or this
- *     is the first token — fetches the JWKS, at most once per keysRefreshMin.
- *     Within that interval a refused fetch is answered from memory rather than
- *     asked again, so an IdP that is down is not hammered either.
+ *   - A token whose key id is known but whose signature does not verify may be
+ *     a forgery, or the IdP may have rotated under the same id. It fetches too,
+ *     under the same limit, but a failed fetch says nothing about the token,
+ *     which has already failed against a key the IdP published: 401.
+ *
+ *   - Keys older than keysMaxAge are fetched again in the background, so a key
+ *     the IdP has withdrawn stops being trusted even if every token keeps
+ *     naming it. Until a fetch succeeds the old keys stay in use: an IdP that
+ *     is down should not also take down every agent that is already signed in.
+ *
+ * The fetch never holds the lock lookups take, so a slow JWKS endpoint stalls
+ * only the requests that are waiting for it, never a token whose key is cached.
  */
 type accessKeys struct {
 	url string
 	hc  *http.Client
 
-	mu      sync.Mutex
+	mu      sync.RWMutex // guards the four below
 	keys    []jose.JSONWebKey
 	fetched time.Time // last attempt, successful or not
-	lastErr error     // of that attempt
+	good    time.Time // last success
+	lastErr error     // of the last attempt
+
+	// fetching admits one fetch at a time; the others wait for its answer
+	// rather than asking again.
+	fetching sync.Mutex
 }
 
-// keysRefreshMin is how often an unknown key id may send vlui to the IdP.
-const keysRefreshMin = 30 * time.Second
+const (
+	// keysRefreshMin is how often a token may send vlui to the IdP for keys.
+	keysRefreshMin = 30 * time.Second
+	// keysMaxAge is how long keys are trusted before they are fetched again.
+	keysMaxAge = time.Hour
+)
 
 func newAccessKeys(url string, hc *http.Client) *accessKeys {
 	return &accessKeys{url: url, hc: hc}
@@ -62,15 +81,26 @@ func (k *accessKeys) VerifySignature(ctx context.Context, raw string) ([]byte, e
 	}
 	kid := jws.Signatures[0].Header.KeyID
 
+	k.refreshIfStale()
+
 	keys, known := k.lookup(kid)
 	if payload, ok := verifyWith(jws, keys); ok {
 		return payload, nil
 	}
+
+	err = k.refresh(ctx)
 	if known {
+		// Failed against a key the IdP published. A fresh set may verify it
+		// (a rotation that kept the id); a failed fetch is no reason to call
+		// it anything but refused.
+		if keys, _ := k.lookup(kid); err == nil {
+			if payload, ok := verifyWith(jws, keys); ok {
+				return payload, nil
+			}
+		}
 		return nil, errors.New("signature does not verify with the issuer's key")
 	}
-
-	if err := k.refresh(ctx); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	keys, _ = k.lookup(kid)
@@ -84,8 +114,8 @@ func (k *accessKeys) VerifySignature(ctx context.Context, raw string) ([]byte, e
 // whether the id is one the IdP is known to publish. A token without a key id
 // is tried against every key, and counts as known once there are any.
 func (k *accessKeys) lookup(kid string) ([]jose.JSONWebKey, bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.mu.RLock()
+	defer k.mu.RUnlock()
 	if kid == "" {
 		return k.keys, len(k.keys) > 0
 	}
@@ -107,19 +137,54 @@ func verifyWith(jws *jose.JSONWebSignature, keys []jose.JSONWebKey) ([]byte, boo
 	return nil, false
 }
 
-// refresh fetches the JWKS unless that was tried within keysRefreshMin. It is
-// serialised by the lock, so a burst of tokens with a new key id costs one
-// fetch.
+// refreshIfStale starts a background fetch when the keys have outlived
+// keysMaxAge, unless one is already running. The request that noticed carries
+// on with the keys it has.
+func (k *accessKeys) refreshIfStale() {
+	k.mu.RLock()
+	stale := !k.good.IsZero() && time.Since(k.good) > keysMaxAge
+	k.mu.RUnlock()
+	if !stale || !k.fetching.TryLock() {
+		return
+	}
+	go func() {
+		defer k.fetching.Unlock()
+		k.fetchNow(context.Background())
+	}()
+}
+
+// refresh fetches the keys unless that was tried within keysRefreshMin, in
+// which case it answers with how that attempt went. One fetch at a time: the
+// others wait for it, and then find it recent.
 func (k *accessKeys) refresh(ctx context.Context) error {
+	k.fetching.Lock()
+	defer k.fetching.Unlock()
+
+	k.mu.RLock()
+	recent := !k.fetched.IsZero() && time.Since(k.fetched) < keysRefreshMin
+	lastErr := k.lastErr
+	k.mu.RUnlock()
+	if recent {
+		return lastErr
+	}
+	return k.fetchNow(ctx)
+}
+
+// fetchNow fetches and stores the result. Called with fetching held.
+//
+// Detached from the caller's cancellation: the answer is shared by every
+// request until the next fetch, so one caller hanging up must not leave the
+// rest with "context canceled" for keysRefreshMin. The HTTP client's timeout
+// still bounds it.
+func (k *accessKeys) fetchNow(ctx context.Context) error {
+	keys, err := k.fetch(context.WithoutCancel(ctx))
+
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if !k.fetched.IsZero() && time.Since(k.fetched) < keysRefreshMin {
-		return k.lastErr
-	}
-	keys, err := k.fetch(ctx)
-	k.fetched, k.lastErr = time.Now(), err
+	now := time.Now()
+	k.fetched, k.lastErr = now, err
 	if err == nil {
-		k.keys = keys
+		k.keys, k.good = keys, now
 	}
 	return err
 }
