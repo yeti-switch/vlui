@@ -108,8 +108,10 @@ cmd/vlui/          flags, wiring, the root router, graceful shutdown
 deploy/alerts/     vmalert rules, and their promtool tests
 internal/config/   the single YAML file; defaults, normalisation, validation
 internal/vl/       VictoriaLogs client — streaming query/tail, hits, facets, fields
-internal/api/      /api/* — parameter clamping, tool filters, error mapping
-internal/auth/     OIDC login and the signed session cookie
+internal/api/      /api/* — parameter clamping, tool filters, error mapping;
+                   mcp.go is the same rail for AI agents, at /mcp
+internal/auth/     OIDC login and the signed session cookie; bearer.go checks
+                   the access tokens /mcp takes instead
 internal/metrics/  the Prometheus exporter and its background probe
 internal/webui/    serving the embedded SPA: history fallback, base path, caching
 web/               Vue 3 + TypeScript + Vite; web/embed.go embeds web/dist

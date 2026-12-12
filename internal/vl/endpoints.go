@@ -153,6 +153,10 @@ type HitsParams struct {
 
 	// Field groups the buckets by a log field, e.g. "level". Optional.
 	Field string
+
+	// FieldsLimit caps how many groups Field produces; VictoriaLogs folds the
+	// rest into one. 0 leaves it to VictoriaLogs, which does not cap.
+	FieldsLimit int
 }
 
 func (c *Client) Hits(ctx context.Context, p HitsParams) (Hits, error) {
@@ -165,6 +169,9 @@ func (c *Client) Hits(ctx context.Context, p HitsParams) (Hits, error) {
 	}
 	if p.Field != "" {
 		form.Set("field", p.Field)
+	}
+	if p.FieldsLimit > 0 {
+		form.Set("fields_limit", strconv.Itoa(p.FieldsLimit))
 	}
 
 	var out Hits

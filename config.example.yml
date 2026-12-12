@@ -170,6 +170,63 @@ auth:
   # token_url: https://idp.example/token
   # jwks_url:  https://idp.example/jwks
 
+  # The endpoint for AI agents (MCP), at <base_path>/mcp. Off by default, and it
+  # needs auth.enabled: there is no anonymous mode.
+  #
+  # An agent cannot carry a browser cookie, so it signs in at the SAME issuer
+  # with a client of its own — a public one, PKCE, no secret — and sends the
+  # access token it gets on every call. It then acts as the user who signed in:
+  # it is offered each tool of the rail that has mcp_allowed: true (see tools
+  # below) and that user may use, as search_<id>, each restricted on the server
+  # to that tool's query, plus the histogram, facets and field lookups. Nothing
+  # it can call changes anything. With no tool opted in — or no tools at all —
+  # it is offered nothing.
+  #
+  # At the provider, register the agent's client alongside this app's own, so
+  # the groups are the same ones:
+  #
+  #   type:          public / native, authorization code + PKCE, no secret
+  #   redirect URI:  http://localhost:33418/callback   (callback_port below)
+  #   access tokens: JWT (RFC 9068, typ at+jwt)
+  #
+  # The user menu in the UI then shows the command to connect.
+  # mcp:
+  #   enabled: true
+  #
+  #   # The public URL of the endpoint, base path included. Required: it is
+  #   # what the agent is told the tokens are for. Its path must be
+  #   # <base_path>/mcp, and is checked against it.
+  #   resource_url: https://logs.example.com/mcp
+  #
+  #   # The clients whose access tokens are accepted. Required. Some providers
+  #   # give every access token the issuer as its audience, so without this a
+  #   # token issued to any other application there would open the logs too.
+  #   client_ids: [vlui-mcp]
+  #
+  #   # The localhost port in the redirect URI registered above. Only shown in
+  #   # the connect command: the agent has to listen on exactly that port.
+  #   # callback_port: 33418
+  #
+  #   # What the connect command names the server. Set it per install when
+  #   # people connect to several: vlui-prod, vlui-staging.
+  #   # server_name: vlui
+  #
+  #   # Must be among the token's aud values, for a provider that scopes access
+  #   # tokens by audience — ZITADEL: the project id.
+  #   # audience: ""
+  #
+  #   # Refuse tokens whose header is not typ: at+jwt. This is what stops an ID
+  #   # token, signed with the same keys, being replayed as an access token.
+  #   # Turn off only for a provider whose JWT access tokens lack that header:
+  #   # every token is then also checked at the provider's userinfo endpoint,
+  #   # which accepts access tokens only, so the provider must have one.
+  #   # require_at_jwt: true
+  #
+  # Groups are read from the access token's groups_claim, or from the
+  # provider's userinfo endpoint when the token has none; with endpoints given
+  # by hand, name it:
+  # userinfo_url: https://idp.example/userinfo
+
 # What the browser tab says this is. Both are written into the page when the
 # server starts rather than set by the JavaScript, so they are right before the
 # app has loaded and on the login page too — which matters when three of these
@@ -217,10 +274,11 @@ auth:
 #          request sends. Treat it as a name rather than a label: renaming it
 #          breaks existing links to that tool.
 #
-#          Letters, digits, dashes and underscores. Not api, healthz, assets,
-#          icons or status: the server answers those paths itself, so a tool
-#          there would be a link that never reaches the UI. Refused at startup
-#          rather than silently.
+#          ASCII letters, digits, dashes and underscores — it is also the
+#          tool's name for AI agents (search_<id>); tooltip and letters may be
+#          in any script. Not api, healthz, assets, icons, status or mcp: the
+#          server answers those paths itself, so a tool there would be a link
+#          that never reaches the UI. Refused at startup rather than silently.
 # tooltip: the label shown on hover. Defaults to the id.
 # icon:    one of gear, yeti, bolt, bug, chart, cloud, database, globe, lock,
 #          phone, server, tag, terminal, window, exchange, paw, clock, cycle,
@@ -377,6 +435,15 @@ auth:
 #     icon: lock
 #     query: 'system: billing'
 #     allowed_groups: [billing, admin]
+#
+# mcp_allowed: true offers a tool to AI agents on the MCP endpoint (see
+# auth.mcp). Off by default, per tool: enabling the endpoint publishes nothing
+# until a tool opts in, and allowed_groups still applies to the agent's user.
+#
+#   - id: apilogs
+#     icon: bolt
+#     query: 'system: api'
+#     mcp_allowed: true
 #
 # Note what this still is not: a restriction on WHICH LOGS EXIST. Anyone who can
 # reach VictoriaLogs directly is unaffected by any of it — keep it on loopback

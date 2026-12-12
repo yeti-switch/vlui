@@ -34,10 +34,11 @@ then declares no metrics port on the container or the Service.
 | `vlui_vl_request_duration_seconds{endpoint}` | histogram | time to response headers — time-to-first-byte for the streaming endpoints, not the life of the stream |
 | `vlui_http_requests_total{route,status}` | counter | requests served, by chi route pattern |
 | `vlui_http_request_duration_seconds{route}` | histogram | time to serve one request |
-| `vlui_query_rows_total` | counter | log lines forwarded to browsers |
-| `vlui_query_bytes_total` | counter | bytes of log data forwarded to browsers |
+| `vlui_query_rows_total` | counter | log lines forwarded to browsers and to agents |
+| `vlui_query_bytes_total` | counter | bytes of log data forwarded to browsers and to agents |
 | `vlui_queries_active` | gauge | queries in flight right now |
 | `vlui_tail_sessions_active` | gauge | live-tail streams open right now |
+| `vlui_auth_bearer_checks_total{result}` | counter | access tokens checked on `/mcp`: `ok`, `no_token` (every agent's first request, before it signs in), `invalid_token`, `insufficient_scope` (not in `allowed_groups`), `idp_unavailable` (the provider did not answer), `idp_error` (the provider answered something vlui cannot use — a wrong `userinfo_url`, signed userinfo; vlui's log says which). The last two are the faults |
 | `vlui_build_info{version,commit}` | gauge | always 1; the build is in the labels |
 
 Plus the usual `go_*` and `process_*` series.

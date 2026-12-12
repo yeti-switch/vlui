@@ -42,8 +42,26 @@ type Auth struct {
 	mu       sync.RWMutex
 	oauth    *oauth2.Config
 	verifier *oidc.IDTokenVerifier
+	// access verifies access tokens for /mcp: the same keys and issuer, with no
+	// client id check — the audience of an access token is not our client id,
+	// and which clients are accepted is decided in verifyAccess instead.
+	access *oidc.IDTokenVerifier
+	// userinfoURL is where groups are read from when an access token carries
+	// none.
+	userinfoURL string
 	// logoutURL is the provider's RP-initiated logout endpoint, when it has one.
 	logoutURL string
+
+	// tokens caches verified MCP access tokens. See bearer.go.
+	tokens tokenCache
+
+	// accessKeys is the key set behind access; under mu. Kept for tests,
+	// which age it to see a rotation picked up.
+	accessKeys *accessKeys
+
+	// OnBearer, when set, is told the result of every bearer check on /mcp
+	// (the Bearer* constants). Set it before serving.
+	OnBearer func(result string)
 }
 
 type ctxKey struct{}
@@ -93,9 +111,17 @@ func New(ctx context.Context, cfg Config, base string, log *slog.Logger) (*Auth,
 		a.setProvider(
 			oauth2.Endpoint{AuthURL: cfg.AuthURL, TokenURL: cfg.TokenURL},
 			oidc.NewVerifier(cfg.Issuer, ks, &oidc.Config{ClientID: cfg.ClientID}),
+			a.accessVerifier(cfg.JWKSURL),
+			cfg.UserInfoURL,
 			"",
 		)
 		log.Info("OIDC configured from the endpoints in the config", "issuer", cfg.Issuer, "client_id", cfg.ClientID)
+		if cfg.MCP.Enabled {
+			// An agent finds where to sign in from the issuer's own discovery
+			// document; vlui cannot hand it endpoints it was given by hand.
+			log.Warn("auth.mcp is enabled with OIDC endpoints given by hand: AI agents can sign in only if the issuer also publishes /.well-known/openid-configuration or /.well-known/oauth-authorization-server",
+				"issuer", cfg.Issuer)
+		}
 		return a, nil
 	}
 
@@ -152,17 +178,47 @@ func (a *Auth) tryDiscover(ctx context.Context) error {
 	// end_session_endpoint is optional, and not part of the core struct.
 	var extra struct {
 		EndSession string `json:"end_session_endpoint"`
+		JWKS       string `json:"jwks_uri"`
 	}
-	logout := ""
+	logout, jwks := "", ""
 	if err := provider.Claims(&extra); err == nil {
-		logout = extra.EndSession
+		logout, jwks = extra.EndSession, extra.JWKS
 	}
 
-	a.setProvider(provider.Endpoint(), provider.Verifier(&oidc.Config{ClientID: a.cfg.ClientID}), logout)
+	userinfo := provider.UserInfoEndpoint()
+	if userinfo == "" {
+		userinfo = a.cfg.UserInfoURL
+	}
+
+	a.setProvider(provider.Endpoint(),
+		provider.Verifier(&oidc.Config{ClientID: a.cfg.ClientID}),
+		a.accessVerifier(jwks),
+		userinfo, logout)
 	return nil
 }
 
-func (a *Auth) setProvider(endpoint oauth2.Endpoint, verifier *oidc.IDTokenVerifier, logoutURL string) {
+// accessVerifier checks the MCP endpoint's access tokens: the issuer's keys,
+// through accessKeys (see keys.go), and no client id check — the audience of an
+// access token is not our client id; which clients are accepted is decided in
+// verifyAccess. Nil when there is no JWKS to check against, which verifyAccess
+// answers as an IdP that is not ready.
+func (a *Auth) accessVerifier(jwksURL string) *oidc.IDTokenVerifier {
+	if jwksURL == "" {
+		return nil
+	}
+	algs := make([]string, len(signingAlgs))
+	for i, alg := range signingAlgs {
+		algs[i] = string(alg)
+	}
+	ks := newAccessKeys(jwksURL, a.http, a.log)
+	a.mu.Lock()
+	a.accessKeys = ks
+	a.mu.Unlock()
+	return oidc.NewVerifier(a.cfg.Issuer, ks,
+		&oidc.Config{SkipClientIDCheck: true, SupportedSigningAlgs: algs})
+}
+
+func (a *Auth) setProvider(endpoint oauth2.Endpoint, verifier, access *oidc.IDTokenVerifier, userinfoURL, logoutURL string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -174,6 +230,8 @@ func (a *Auth) setProvider(endpoint oauth2.Endpoint, verifier *oidc.IDTokenVerif
 		Scopes:       a.cfg.Scopes,
 	}
 	a.verifier = verifier
+	a.access = access
+	a.userinfoURL = userinfoURL
 	a.logoutURL = logoutURL
 }
 
@@ -613,21 +671,11 @@ func claimValues(claims map[string]any, path string) []string {
 	if path == "" {
 		return nil
 	}
-	if v, ok := claims[path]; ok {
-		return asStrings(v)
+	v, ok := claimAt(claims, path)
+	if !ok {
+		return nil
 	}
-
-	var cur any = claims
-	for _, part := range strings.Split(path, ".") {
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil
-		}
-		if cur, ok = m[part]; !ok {
-			return nil
-		}
-	}
-	return asStrings(cur)
+	return asStrings(v)
 }
 
 func asStrings(v any) []string {

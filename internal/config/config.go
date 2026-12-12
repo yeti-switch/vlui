@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -213,7 +212,11 @@ type Tool struct {
 	// an earlier version did — meant renaming a tool silently broke every link
 	// to it, and two tools whose names differed only in punctuation collided.
 	//
-	// Letters, digits, dashes and underscores, and not one of reservedIDs.
+	// ASCII letters, digits, dashes and underscores, and not one of
+	// reservedIDs. ASCII because the id is also a name other programs read:
+	// an AI agent is offered the tool as search_<id>, and MCP clients accept
+	// only [A-Za-z0-9_.-] there. The tooltip and letters are what people read,
+	// and those may be in any script.
 	ID string `yaml:"id"`
 
 	// Tooltip is the label shown on hover. Required: an icon-only rail with an
@@ -277,6 +280,14 @@ type Tool struct {
 	// match and a tool carrying this is refused at startup rather than silently
 	// admitting everyone.
 	AllowedGroups []string `yaml:"allowed_groups"`
+
+	// MCPAllowed offers this tool to AI agents on the MCP endpoint, as
+	// search_<id>. Off by default: switching the endpoint on publishes nothing
+	// until a tool says so, one tool at a time, so what an agent may read is
+	// decided per slice of the logs rather than inherited from the whole rail.
+	//
+	// allowed_groups still applies: an agent acts as the user who signed it in.
+	MCPAllowed bool `yaml:"mcp_allowed"`
 }
 
 // Field is one column: the log field to show, optionally what to call it in the
@@ -544,6 +555,25 @@ func (c *Config) validate() error {
 		return fmt.Errorf("victorialogs.timeout must be positive")
 	}
 
+	// The endpoint for agents has no anonymous mode: an agent is not behind
+	// the IP allowlist a browser on the office network is, and a log reader
+	// that answers anything able to reach it is not something to switch on by
+	// leaving a line out.
+	if c.Auth.MCP.Enabled && !c.Auth.Enabled {
+		return fmt.Errorf("auth.mcp.enabled needs auth.enabled — the MCP endpoint accepts only access tokens from auth.issuer, and is never served without authentication")
+	}
+	if c.Auth.MCP.Enabled {
+		// The endpoint is at <base_path>/mcp, exactly. A resource_url that says
+		// otherwise sends every agent to a 404 or to the SPA, which answers 200
+		// with HTML and no challenge — nothing an agent can make sense of.
+		if u, err := url.Parse(c.Auth.MCP.ResourceURL); err == nil && u.Host != "" {
+			if want := c.BasePath + "/mcp"; u.Path != want {
+				return fmt.Errorf("auth.mcp.resource_url %q has the path %q; with base_path %q the endpoint is at %q",
+					c.Auth.MCP.ResourceURL, u.Path, c.BasePath, want)
+			}
+		}
+	}
+
 	c.UI.Title = strings.TrimSpace(c.UI.Title)
 	c.UI.Favicon = strings.TrimSpace(c.UI.Favicon)
 
@@ -585,11 +615,15 @@ func (c *Config) validateTools() error {
 			return fmt.Errorf("tools[%d] (%s): id must be set — it is what the URL carries and what each request sends", i, orUnnamed(t.Tooltip))
 		}
 		if bad := firstBadIDRune(t.ID); bad != 0 {
-			return fmt.Errorf("tools[%d]: id %q contains %q; use letters, digits, dashes and underscores", i, t.ID, bad)
+			return fmt.Errorf("tools[%d]: id %q contains %q; use ASCII letters, digits, dashes and underscores (the tooltip and letters may be in any script)", i, t.ID, bad)
 		}
 		if reservedIDs[t.ID] {
 			return fmt.Errorf("tools[%d]: id %q is one of the paths this app answers itself (%s), so /%s would never select the tool; pick another id",
 				i, t.ID, strings.Join(reservedNames(), ", "), t.ID)
+		}
+		if t.MCPAllowed && len(t.ID) > maxMCPToolID {
+			return fmt.Errorf("tools[%d]: id %q is %d characters; with mcp_allowed it may be at most %d, because an AI agent is offered the tool as search_%s and such names are limited to 64",
+				i, t.ID, len(t.ID), maxMCPToolID, t.ID)
 		}
 		if first, dup := seen[t.ID]; dup {
 			return fmt.Errorf("tools[%d] and tools[%d]: both use the id %q, which has to be unique — it is how a request names one tool rather than the other",
@@ -678,7 +712,14 @@ var reservedIDs = map[string]bool{
 	"assets":  true,
 	"icons":   true,
 	"status":  true,
+	// The endpoint for AI agents. Reserved whether or not it is switched on:
+	// an id that stops working the day somebody enables it is a trap.
+	"mcp": true,
 }
+
+// maxMCPToolID keeps "search_<id>", the name a tool has on the MCP endpoint,
+// within the 64 characters MCP clients accept for a tool name.
+const maxMCPToolID = 64 - len("search_")
 
 /* validateValueStyles checks every rule of every style, fills in the default
  * type, and parses the ranges once so the hot path never has to.
@@ -837,7 +878,7 @@ func reservedNames() []string {
 // which are percent-encoded by the browser and perfectly legible in a config.
 func firstBadIDRune(id string) rune {
 	for _, r := range id {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
 			continue
 		}
 		return r

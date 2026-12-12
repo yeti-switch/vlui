@@ -16,7 +16,7 @@ import (
 // per data path, and say nothing about which logs fill them. Who may see them
 // at all is status.allowed_groups.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if !inGroups(r, s.cfg.Status.AllowedGroups) {
+	if !inGroups(r.Context(), s.cfg.Status.AllowedGroups) {
 		s.log.Warn("status refused", "path", r.URL.Path)
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error": "the status page is restricted to other groups",

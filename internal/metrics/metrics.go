@@ -44,6 +44,8 @@ type Metrics struct {
 	queryBytes   prometheus.Counter
 	queriesLive  prometheus.Gauge
 	tailSessions prometheus.Gauge
+
+	bearerChecks *prometheus.CounterVec // result
 }
 
 func New(version, commit string) *Metrics {
@@ -80,11 +82,11 @@ func New(version, commit string) *Metrics {
 
 		queryRows: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace, Name: "query_rows_total",
-			Help: "Log lines forwarded to browsers.",
+			Help: "Log lines forwarded to browsers and to agents.",
 		}),
 		queryBytes: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace, Name: "query_bytes_total",
-			Help: "Bytes of log data forwarded to browsers.",
+			Help: "Bytes of log data forwarded to browsers and to agents.",
 		}),
 		queriesLive: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Name: "queries_active",
@@ -94,6 +96,12 @@ func New(version, commit string) *Metrics {
 			Namespace: namespace, Name: "tail_sessions_active",
 			Help: "Live-tail streams open right now.",
 		}),
+
+		bearerChecks: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace, Name: "auth_bearer_checks_total",
+			Help: "Access tokens checked on the MCP endpoint, by result " +
+				"(ok, no_token, invalid_token, insufficient_scope, idp_unavailable, idp_error).",
+		}, []string{"result"}),
 	}
 
 	buildInfo := prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -106,12 +114,23 @@ func New(version, commit string) *Metrics {
 		m.httpRequests, m.httpDuration,
 		m.vlRequests, m.vlDuration,
 		m.queryRows, m.queryBytes, m.queriesLive, m.tailSessions,
+		m.bearerChecks,
 		buildInfo,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
 	return m
+}
+
+// BearerCheck counts one access token check on /mcp. no_token is every agent's
+// first request, before it has signed in; idp_unavailable and idp_error are the
+// faults.
+func (m *Metrics) BearerCheck(result string) {
+	if m == nil {
+		return
+	}
+	m.bearerChecks.WithLabelValues(result).Inc()
 }
 
 // ObserveHTTP records one served request. route is the chi pattern, not the

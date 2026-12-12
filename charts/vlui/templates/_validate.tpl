@@ -32,6 +32,22 @@ quietly wrong.
   {{- end -}}
 
   {{/*
+  The same trap in auth.mcp, where it is likelier still: a ZITADEL audience is
+  the project id, eighteen digits, which renders back as 312345678901234560 —
+  and then every agent's token is refused for the wrong audience.
+  */}}
+  {{- with $auth.mcp -}}
+    {{- if and .audience (ne (kindOf .audience) "string") -}}
+      {{- fail (printf "config.auth.mcp.audience is a %s, not a string — YAML read it as a number. Quote it: audience: \"...\"" (kindOf .audience)) -}}
+    {{- end -}}
+    {{- range $i, $id := .client_ids -}}
+      {{- if ne (kindOf $id) "string" -}}
+        {{- fail (printf "config.auth.mcp.client_ids[%d] is a %s, not a string — YAML read it as a number. Quote it." $i (kindOf $id)) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+
+  {{/*
   An empty cookie_secret is allowed — vlui generates one at startup — but only
   for a single pod. Each replica generates its OWN, so a session created against
   one is refused by the others: behind a Service, people are signed out at

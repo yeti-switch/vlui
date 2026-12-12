@@ -81,6 +81,18 @@ export interface User {
   groups?: string[]
 }
 
+// How to point an AI agent at this server's /mcp: the arguments of the command
+// the connect dialog shows. Nothing in it is a secret.
+export interface MCPInfo {
+  // The name to give the server in the agent's config (auth.mcp.server_name).
+  server_name: string
+  url: string
+  client_id: string
+  callback_port?: number
+  // Absent for an http issuer, which Claude Code would refuse here.
+  auth_server_metadata_url?: string
+}
+
 // What GET /api/config answers: everything the SPA cannot work out for itself.
 export interface AppConfig {
   version: string
@@ -99,6 +111,8 @@ export interface AppConfig {
   // The value styles a tool's fields refer to by name. Absent when no tool this
   // account can see uses one.
   value_styles?: Record<string, ValueStyle>
+  // Absent when the MCP endpoint is off.
+  mcp?: MCPInfo
 }
 
 export interface HitsSeries {

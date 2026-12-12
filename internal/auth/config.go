@@ -12,6 +12,9 @@ package auth
 
 import (
 	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -116,7 +119,60 @@ type Config struct {
 	// strings, an object whose keys are the names (Zitadel), or a lone string
 	// are all read the same way. See claimValues.
 	GroupsClaim string `yaml:"groups_claim"`
+
+	// MCP turns on the /mcp endpoint for AI agents. See MCPConfig.
+	MCP MCPConfig `yaml:"mcp"`
 }
+
+// MCPConfig makes vlui an OAuth resource server for the MCP endpoint: the
+// agent signs in at the same issuer, with a client registered for it, and sends
+// the access token it got as a Bearer header.
+type MCPConfig struct {
+	Enabled bool `yaml:"enabled"`
+
+	// ResourceURL is the public URL of the endpoint, as the agent is given it,
+	// base path included: https://logs.example.com/logs/mcp. Required.
+	ResourceURL string `yaml:"resource_url"`
+
+	// ClientIDs are the clients whose access tokens are accepted. Required:
+	// some providers give every access token the issuer as its audience,
+	// whichever application it was issued to, so without this a token handed to
+	// some other application on the same issuer would open the logs too.
+	ClientIDs []string `yaml:"client_ids"`
+
+	// Audience, when set, must be one of the token's aud values — for a provider
+	// that does scope access tokens by audience, such as Zitadel (the project id).
+	Audience string `yaml:"audience"`
+
+	// RequireATJWT refuses tokens whose JOSE typ is not at+jwt (RFC 9068). It is
+	// what keeps an ID token, signed by the same keys, from being replayed as an
+	// access token. Default true; turn it off only for a provider that issues
+	// JWT access tokens without that header. Off, every token is also put to
+	// the provider's userinfo endpoint, which accepts access tokens only — so
+	// one is then required, and costs a call per token (cached).
+	RequireATJWT *bool `yaml:"require_at_jwt"`
+
+	// CallbackPort is the localhost port in the redirect URI registered for
+	// the agent's client (http://localhost:<port>/callback). vlui never uses
+	// it; the UI puts it in the connect command it shows, since the agent must
+	// listen on exactly that port. 0 leaves it out.
+	CallbackPort int `yaml:"callback_port"`
+
+	// ServerName is the name the UI's connect instructions give the server in
+	// the agent's config: `claude mcp add … <name> …` and the .mcp.json key.
+	// Default "vlui"; set it per install, e.g. vlui-prod, so a user connected
+	// to several keeps them apart. Letters, digits, "-" and "_", starting with
+	// a letter or digit: what Claude Code accepts, safe to paste into a shell
+	// unquoted, and never mistaken for an option.
+	ServerName string `yaml:"server_name"`
+}
+
+// DefaultServerName is server_name when the config gives none.
+const DefaultServerName = "vlui"
+
+// serverNameRe starts with a letter or digit: a leading "-" would be read as an
+// option by `claude mcp add`.
+var serverNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // Validate reports whether this configuration could start, without contacting
 // the provider. It is what `vlui -check-config` calls: the deeper checks live
@@ -153,6 +209,13 @@ func (c *Config) applyDefaults() {
 	if c.Timeout <= 0 {
 		c.Timeout = 10 * time.Second
 	}
+	if c.MCP.ServerName == "" {
+		c.MCP.ServerName = DefaultServerName
+	}
+	if c.MCP.RequireATJWT == nil {
+		t := true
+		c.MCP.RequireATJWT = &t
+	}
 }
 
 func (c *Config) validate() error {
@@ -187,6 +250,32 @@ func (c *Config) validate() error {
 	if c.Logout != LogoutLocal && c.Logout != LogoutProvider {
 		return fmt.Errorf("auth: logout must be %q or %q, got %q",
 			LogoutLocal, LogoutProvider, c.Logout)
+	}
+	if c.MCP.Enabled {
+		// The issuer is what the agent is sent to and what every token's iss
+		// is checked against, so hand-given endpoints do not replace it here.
+		if c.Issuer == "" {
+			return fmt.Errorf("auth.mcp: auth.issuer is required — it is where the agent signs in, and must equal the iss claim of the access tokens")
+		}
+		if len(c.MCP.ClientIDs) == 0 {
+			return fmt.Errorf("auth.mcp: client_ids is required — the access tokens of which clients may read logs")
+		}
+		for i, id := range c.MCP.ClientIDs {
+			// An empty entry would match a token that names no client at all.
+			if strings.TrimSpace(id) == "" {
+				return fmt.Errorf("auth.mcp: client_ids[%d] is empty", i)
+			}
+		}
+		u, err := url.Parse(c.MCP.ResourceURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("auth.mcp: resource_url %q must be an absolute http(s) URL, e.g. https://logs.example.com/mcp", c.MCP.ResourceURL)
+		}
+		if c.MCP.CallbackPort < 0 || c.MCP.CallbackPort > 65535 {
+			return fmt.Errorf("auth.mcp: callback_port %d is not a port", c.MCP.CallbackPort)
+		}
+		if !serverNameRe.MatchString(c.MCP.ServerName) {
+			return fmt.Errorf("auth.mcp: server_name %q must be 1-64 letters, digits, \"-\" or \"_\", starting with a letter or digit", c.MCP.ServerName)
+		}
 	}
 	return nil
 }

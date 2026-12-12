@@ -76,6 +76,15 @@ config:
     # cookie_secret: ""          # openssl rand -hex 32
     # allowed_groups: [noc]
 
+    # The endpoint for AI agents, at <base_path>/mcp. Needs enabled: true above,
+    # and a second, public (PKCE) client at the same issuer for the agent. The
+    # HTTPRoute already carries it: it is a path under the app's own prefix.
+    # mcp:
+    #   enabled: true
+    #   resource_url: https://logs.example.com/mcp
+    #   client_ids: [vlui-mcp]
+    #   callback_port: 33418
+
   # Icons in the left rail. Each scopes the session to a slice of the logs, and
   # the filter is applied by the server on every request.
   # tools:
@@ -85,6 +94,7 @@ config:
   #     tooltip: Yeti Logs
   #     icon: yeti
   #     query: 'named_tags.system: yeti'
+  #     mcp_allowed: true         # offer to AI agents (auth.mcp); off by default
 
   metrics:
     listen: 0.0.0.0:9108
