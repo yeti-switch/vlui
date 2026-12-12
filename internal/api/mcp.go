@@ -672,18 +672,32 @@ func (s *Server) mcpHits(ctx context.Context, _ *mcp.CallToolRequest, in hitsIn)
 // hitsStep is the bucket width actually used: whole milliseconds, which is what
 // VictoriaLogs is sent, and wide enough for at most mcpMaxBuckets buckets.
 func hitsStep(step, window time.Duration) (time.Duration, bool) {
-	// Rounded, not up: the window is "an hour" plus the microseconds it took
-	// to compute, and a bucket or so over the bound is not what it is for.
-	min := max((window / mcpMaxBuckets).Round(time.Millisecond), time.Millisecond)
+	min := minStep(window)
 	if step < min {
 		// From a second up, the same readable widths the UI's histogram uses:
-		// "10m", not the exact "10m4.8s" that a thousand buckets would be.
+		// "10m", not the exact "10m4.8s" that a thousand buckets would be. The
+		// ladder stops at a week, so a range longer than a thousand weeks —
+		// an agent asking for "everything since 1970" — keeps min itself.
 		if min >= time.Second {
-			return niceStep(window, mcpMaxBuckets), true
+			return max(niceStep(window, mcpMaxBuckets), min), true
 		}
 		return min, true
 	}
 	return step.Truncate(time.Millisecond), false
+}
+
+// minStep is the narrowest step that gives at most mcpMaxBuckets buckets over
+// window, in whole milliseconds: rounded up, so the bound holds, except for a
+// remainder under stepSlack — the microseconds it took to compute "an hour
+// ago", which would otherwise turn a 1ms step into 2ms.
+func minStep(window time.Duration) time.Duration {
+	const stepSlack = 10 * time.Microsecond
+	exact := window / mcpMaxBuckets
+	min := exact.Truncate(time.Millisecond)
+	if exact-min > stepSlack {
+		min += time.Millisecond
+	}
+	return max(min, time.Millisecond)
 }
 
 func (s *Server) mcpFacets(ctx context.Context, _ *mcp.CallToolRequest, in facetsIn) (*mcp.CallToolResult, any, error) {

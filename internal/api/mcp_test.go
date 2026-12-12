@@ -741,6 +741,8 @@ func TestMCPHitsStepIsBounded(t *testing.T) {
 		{map[string]any{"start": "-168h", "step": "1s"}, "900000ms", "widened"}, // 604.8s → the next readable width
 		{map[string]any{"start": "-1h", "step": "500us"}, "5000ms", "widened"},
 		{map[string]any{"start": "-10m", "step": "1ms"}, "600ms", "widened"},
+		// Rounded up, so the bound holds: 1.49ms would be 1490 buckets at 1ms.
+		{map[string]any{"start": "-1490ms", "step": "1ms"}, "2ms", "widened"},
 		{map[string]any{"start": "-1s", "step": "500us"}, "1ms", "widened"},
 		{map[string]any{"start": "-1h", "step": "5m"}, "300000ms", ""},
 	}
@@ -754,6 +756,24 @@ func TestMCPHitsStepIsBounded(t *testing.T) {
 		}
 		if strings.Contains(text, "widened") != (c.note != "") {
 			t.Errorf("%v: answer = %s", c.args, text)
+		}
+	}
+
+	// Past the end of the readable ladder (a week): "everything since 1970"
+	// must still come to at most mcpMaxBuckets buckets.
+	for _, start := range []string{"0", "1700-01-01T00:00:00Z"} {
+		text, failed := callTool(t, cs, "log_hits", map[string]any{"start": start, "step": "1s"})
+		if failed {
+			t.Fatalf("start %s: %s", start, text)
+		}
+		step, err := time.ParseDuration(f.lastForm.Get("step"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		from, _ := time.Parse(time.RFC3339Nano, f.lastForm.Get("start"))
+		to, _ := time.Parse(time.RFC3339Nano, f.lastForm.Get("end"))
+		if buckets := to.Sub(from) / step; buckets > 1000 {
+			t.Errorf("start %s: step %s gives %d buckets", start, step, buckets)
 		}
 	}
 

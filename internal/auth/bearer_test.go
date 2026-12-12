@@ -28,6 +28,7 @@ type idp struct {
 
 	published atomic.Pointer[rsa.PublicKey] // what /keys serves, as k1
 	gate      atomic.Pointer[chan struct{}] // when set, /keys waits for it to close
+	keysFail  atomic.Bool                   // when set, /keys answers 503
 	issued    sync.Map                      // access tokens minted, for userinfo
 
 	userinfo atomic.Int32 // calls
@@ -56,6 +57,10 @@ func newIDP(t *testing.T) *idp {
 			p.keys.Add(1)
 			if g := p.gate.Load(); g != nil {
 				<-*g
+			}
+			if p.keysFail.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
 			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
 				{Key: p.published.Load(), KeyID: "k1", Algorithm: "RS256", Use: "sig"},
@@ -829,5 +834,40 @@ func TestBearerSlowKeyFetchDoesNotBlockKnownKeys(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("a token with a cached key waited for the hanging fetch")
+	}
+}
+
+// Stale keys stay stale while the IdP fails, so the refresh they start must be
+// rate-limited like any other fetch: otherwise every request — forged ones
+// included — asks the failing IdP again.
+func TestBearerStaleKeysDoNotHammerAFailingIdP(t *testing.T) {
+	p := newIDP(t)
+	a := bearerAuth(t, p, nil)
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	p.keysFail.Store(true)
+	ks := keysOf(t, a)
+	ks.age(keysMaxAge + time.Minute)
+
+	forger := newIDP(t)
+	for range 50 {
+		tok := forger.sign(t, "at+jwt", map[string]any{
+			"iss": p.url, "sub": "mallory", "client_id": "vlui-mcp", "exp": time.Now().Add(time.Minute).Unix(),
+		})
+		if rec, _ := callMCP(t, a, tok); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("a forged token: status %d, want 401", rec.Code)
+		}
+	}
+	// Let any background fetch finish before counting.
+	ks.fetching.Lock()
+	ks.fetching.Unlock()
+	if n := p.keys.Load(); n != 2 {
+		t.Errorf("JWKS fetched %d times, want 2: the first, and one refresh of the stale keys", n)
+	}
+
+	// A valid token is still judged by the cached keys while the IdP is down.
+	if rec, _ := callMCP(t, a, goodToken(t, p)); rec.Code != http.StatusOK {
+		t.Errorf("a valid token during the outage: status %d", rec.Code)
 	}
 }

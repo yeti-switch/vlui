@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ import (
 type accessKeys struct {
 	url string
 	hc  *http.Client
+	log *slog.Logger // for the background refresh, which has no caller to tell
 
 	mu      sync.RWMutex // guards the four below
 	keys    []jose.JSONWebKey
@@ -64,8 +66,8 @@ const (
 	keysMaxAge = time.Hour
 )
 
-func newAccessKeys(url string, hc *http.Client) *accessKeys {
-	return &accessKeys{url: url, hc: hc}
+func newAccessKeys(url string, hc *http.Client, log *slog.Logger) *accessKeys {
+	return &accessKeys{url: url, hc: hc, log: log}
 }
 
 // VerifySignature implements oidc.KeySet. Its errors are wrapped by go-oidc
@@ -140,17 +142,35 @@ func verifyWith(jws *jose.JSONWebSignature, keys []jose.JSONWebKey) ([]byte, boo
 // refreshIfStale starts a background fetch when the keys have outlived
 // keysMaxAge, unless one is already running. The request that noticed carries
 // on with the keys it has.
+//
+// Stale keys stay stale until a fetch succeeds, so the age of the last success
+// alone would start a fetch on every request while the IdP is failing — for
+// forged tokens too. Attempts are rate-limited like every other fetch.
 func (k *accessKeys) refreshIfStale() {
-	k.mu.RLock()
-	stale := !k.good.IsZero() && time.Since(k.good) > keysMaxAge
-	k.mu.RUnlock()
-	if !stale || !k.fetching.TryLock() {
+	if !k.dueStale() || !k.fetching.TryLock() {
 		return
 	}
 	go func() {
 		defer k.fetching.Unlock()
-		k.fetchNow(context.Background())
+		// Asked again with the lock held: another fetch may have finished
+		// between the check above and taking it.
+		if !k.dueStale() {
+			return
+		}
+		if err := k.fetchNow(context.Background()); err != nil && k.log != nil {
+			k.log.Warn("mcp: cannot refresh the issuer's signing keys; the cached ones stay in use",
+				"jwks_url", k.url, "retry_in", keysRefreshMin, "err", err)
+		}
 	}()
+}
+
+// dueStale reports whether the keys are past keysMaxAge and no fetch has been
+// tried within keysRefreshMin.
+func (k *accessKeys) dueStale() bool {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	return !k.good.IsZero() && time.Since(k.good) > keysMaxAge &&
+		time.Since(k.fetched) >= keysRefreshMin
 }
 
 // refresh fetches the keys unless that was tried within keysRefreshMin, in

@@ -210,7 +210,7 @@ func (a *Auth) accessVerifier(jwksURL string) *oidc.IDTokenVerifier {
 	for i, alg := range signingAlgs {
 		algs[i] = string(alg)
 	}
-	ks := newAccessKeys(jwksURL, a.http)
+	ks := newAccessKeys(jwksURL, a.http, a.log)
 	a.mu.Lock()
 	a.accessKeys = ks
 	a.mu.Unlock()
